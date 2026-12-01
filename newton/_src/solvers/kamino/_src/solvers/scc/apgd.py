@@ -247,7 +247,7 @@ class UnilateralAPGD:
         )
         self.full_matvec(self.response, y, mask)
 
-    def solve(self, problem, *, block_iteration=-1):
+    def solve(self, problem, *, block_iteration=-1, bounds=None):
         """Update unilateral impulses through bounded frozen-correction solves.
 
         Each correction restarts acceleration, solves its QP to the inner
@@ -262,6 +262,8 @@ class UnilateralAPGD:
             problem: Dual problem supplying the operator and constraint data.
             block_iteration: Current bilateral/unilateral alternation index.
                 A negative value bypasses per-world alternation limits.
+            bounds: Optional projection bounds that hold drives at the
+                impulses from the alternating joint block.
         """
         self.problem = problem
         data = problem.data
@@ -269,7 +271,10 @@ class UnilateralAPGD:
         status = owner.data.status
         solution = owner.data.solution.lambdas
         layout = [data.dim, data.vio, data.njc]
-        projection = [*layout, data.nbc, data.nl, data.bcio, data.cio, data.mu, data.bound_lower, data.bound_upper]
+        probe_bounds = [data.nbc, data.bcio, *(bounds if bounds is not None else (None, None))]
+        if bounds is None:
+            bounds = (data.bound_lower, data.bound_upper)
+        projection = [*layout, data.nbc, data.nl, data.bcio, data.cio, data.mu, *bounds]
         self.correction_condition.zero_()
         self._launch(
             kernels.initialize_phase,
@@ -290,13 +295,16 @@ class UnilateralAPGD:
 
             def estimate_scale(retry=False):
                 """Measure the effective operator, including its factored Schur response."""
-                self._launch(kernels.seed_scale_probe, [*layout, self.estimating, retry, self.probe], rows=True)
+                self._launch(
+                    kernels.seed_scale_probe, [*layout, *probe_bounds, self.estimating, retry, self.probe], rows=True
+                )
                 self.matvec(self.probe, self.product, self.estimating)
                 self.scale_condition.zero_()
                 self._launch(
                     kernels.finish_scale_probe,
                     [
                         *layout,
+                        *probe_bounds,
                         self.probe,
                         self.product,
                         retry,

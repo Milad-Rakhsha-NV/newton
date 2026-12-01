@@ -16,10 +16,12 @@ from newton.tests.kamino.utils.solver_configs import (
     KAMINO_CONFIGS,
     PADMM_CONFIG_NAMES,
     make_padmm_sparse_fused_config,
+    make_scc_sparse_config,
     make_single_iteration_config,
     solve_variants,
 )
 from newton.tests.unittest_utils import NewtonTestCase
+from newton.tests.utils import basics
 
 _BODY_MASS = 1.0
 _BODY_INERTIA = 1.0
@@ -277,6 +279,82 @@ class TestSolverKaminoJointEffortLimitImplicitPd(NewtonTestCase):
                     self.assertAlmostEqual(float(efforts[world]), effort, delta=0.02)
                     self.assertAlmostEqual(float(velocities[world]), DT * effort / inertia, delta=0.002)
 
+    def test_alternating_matches_schur_for_bounded_pd(self):
+        """Recover the same interior and saturated drive response in one coupling iteration."""
+        targets = (0.2, -0.2, 2.0, -2.0)
+        kp, kd, limit = 10.0, 2.0, 10.0
+        armature, body_inertia = 0.011, 1.0e-4
+        inertia = body_inertia + _BODY_MASS * _BODY_COM_X**2 + armature
+        expected = np.clip(kp * np.array(targets) * inertia / (inertia + DT * kd + DT * DT * kp), -limit, limit)
+        model = _build_revolute(
+            limit, target_ke=kp, target_kd=kd, armatures=(armature,) * len(targets), body_inertia=body_inertia
+        )
+        control = model.control()
+        control.joint_target_q.assign(targets)
+        for name, factory in KAMINO_CONFIGS:
+            if name in PADMM_CONFIG_NAMES:
+                continue
+            for unilateral_solver in ("pgs", "apgd"):
+                results = []
+                for schur in (False, True):
+                    config = factory()
+                    config.scc.use_schur_complement = schur
+                    config.scc.unilateral_solver = unilateral_solver
+                    config.scc.max_alternating_iterations = 1
+                    config.scc.inequality_sweeps_per_iteration = 10
+                    state = _step(SolverKamino(model, config), model, control)
+                    results.append((state.joint_lambdas_tau.numpy(), state.joint_qd.numpy()))
+                with self.subTest(config=name, unilateral_solver=unilateral_solver):
+                    alternating, schur = results
+                    np.testing.assert_allclose(alternating[0], expected, atol=2.0e-2)
+                    np.testing.assert_allclose(alternating[1], DT * expected / inertia, atol=2.0e-3)
+                    np.testing.assert_allclose(alternating[0], schur[0], atol=2.0e-2)
+                    np.testing.assert_allclose(alternating[1], schur[1], atol=2.0e-3)
+
+    def test_alternating_matches_schur_for_driven_fourbar_on_ground(self):
+        """Recover the closed-loop velocities with two drives and active ground contact."""
+        builder = basics.build_boxes_fourbar(floatingbase=True, limits=False, friction=0.0, use_custom_shape_cfg=True)
+        SolverKamino.register_custom_attributes(builder)
+        driven_joints = (1, 3)
+        for joint in driven_joints:
+            dof = builder.joint_qd_start[joint]
+            builder.joint_effort_limit[dof] = 0.8
+            builder.joint_armature[dof] = 0.1
+            builder.joint_target_mode[dof] = newton.JointTargetMode.POSITION_VELOCITY
+            builder.joint_target_ke[dof] = 100.0
+            builder.joint_target_kd[dof] = 2.0
+
+        model = builder.finalize()
+        state_in = _initial_state(model)
+        control = model.control()
+        targets = control.joint_target_q.numpy()
+        targets[[builder.joint_q_start[joint] for joint in driven_joints]] = (0.001, 0.1)
+        control.joint_target_q.assign(targets)
+
+        states = []
+        for schur in (False, True):
+            config = make_scc_sparse_config()
+            config.use_collision_detector = True
+            config.scc.use_schur_complement = schur
+            config.scc.max_alternating_iterations = 32
+            config.scc.inequality_sweeps_per_iteration = 10
+            solver = SolverKamino(model, config)
+            state_out = model.state()
+            solver.step(state_in, state_out, control, None, 0.004)
+            native = solver._solver_kamino
+            with self.subTest(schur=schur):
+                self.assertGreater(int(native.data.info.num_contacts.numpy()[0]), 0)
+                effort = state_out.joint_lambdas_tau.numpy()[[builder.joint_qd_start[joint] for joint in driven_joints]]
+                self.assertGreater(abs(float(effort[0])), 0.03)
+                self.assertLess(abs(float(effort[0])), 0.7)
+                self.assertAlmostEqual(float(effort[1]), 0.8, delta=1.0e-5)
+                self.assertLess(float(native.solver_fd.data.status.numpy()[0]["r_d"]), 2.0e-4)
+            states.append(state_out)
+
+        alternating, schur = states
+        np.testing.assert_allclose(alternating.joint_lambdas_tau.numpy(), schur.joint_lambdas_tau.numpy(), atol=1.0e-3)
+        np.testing.assert_allclose(alternating.body_qd.numpy(), schur.body_qd.numpy(), atol=3.0e-3)
+
 
 class TestSolverKaminoJointEffortLimitWarmstart(NewtonTestCase):
     def setUp(self):
@@ -291,13 +369,15 @@ class TestSolverKaminoJointEffortLimitWarmstart(NewtonTestCase):
             self.skipTest("CUDA graph replay requires a CUDA device")
         targets = (0.2, -0.2, 2.0, -2.0)
         inertia = 1.0e-4 + _BODY_MASS * _BODY_COM_X**2 + 0.011
-        for config_name, config_factory in KAMINO_CONFIGS:
-            if config_name in PADMM_CONFIG_NAMES:
-                continue
+        configs = [(name, factory()) for name, factory in KAMINO_CONFIGS if name not in PADMM_CONFIG_NAMES]
+        alternating = make_scc_sparse_config()
+        alternating.scc.use_schur_complement = False
+        configs.append(("scc_sparse_alternating", alternating))
+        for config_name, config in configs:
             model = _build_revolute(
                 10.0, target_ke=10.0, target_kd=2.0, armatures=(0.011,) * len(targets), body_inertia=1.0e-4
             )
-            solver = SolverKamino(model, config_factory())
+            solver = SolverKamino(model, config)
             state_in, state_out = _initial_state(model), model.state()
             control = model.control()
             control.joint_target_q.assign(targets)
