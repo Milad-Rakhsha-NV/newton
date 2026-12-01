@@ -132,6 +132,7 @@ class SparseSCCPath:
         all_worlds_mask: wp.array[wp.bool],
         should_solve_bilateral_after_block,
         set_bilateral_active_dim,
+        alternating_effort,
     ):
         """Initialize the sparse-path workspace references."""
         self.device = device
@@ -157,6 +158,7 @@ class SparseSCCPath:
         self.all_worlds_mask = all_worlds_mask
         self.should_solve_bilateral_after_block = should_solve_bilateral_after_block
         self.set_bilateral_active_dim = set_bilateral_active_dim
+        self.alternating_effort = alternating_effort
         self.bilateral_nzb_pairs: (
             tuple[
                 wp.array[wp.int32],
@@ -236,12 +238,14 @@ class SparseSCCPath:
                     )
                 ):
                     self.joint_block_solver = JointBlockSolver.create(self, persistent=self.size.num_worlds <= 16)
-            # Alternating solves of small blocks reuse one inverse per factorization.
+            # Reuse the inverse for small blocks when no drive-response
+            # correction needs to cancel the factorized joint reaction.
             elif (
                 self.device.is_cuda
                 and isinstance(self.bilateral_solver, LLTBlockedSolver)
                 and not self.use_schur_complement
                 and not self.data.state._sparse_coupling_allocated
+                and self.alternating_effort is None
                 and self.size.max_of_num_bilateral_joint_cts <= SMALL_BILATERAL_INVERSE_SIZE
             ):
                 operator = self.data.bilateral_operator
@@ -561,10 +565,13 @@ def _launch_sparse_inequality_pgs(
     *,
     world_start: int = 0,
     world_count: int | None = None,
+    bounds=None,
 ) -> None:
     """Apply colored sparse PGS, optionally to a batch of independent worlds."""
     if world_count is None:
         world_count = path.size.num_worlds
+    if bounds is None:
+        bounds = (problem.data.bound_lower, problem.data.bound_upper)
     state = path.data.state
     jacobians = path.jacobians
     if jacobians is None:
@@ -713,8 +720,7 @@ def _launch_sparse_inequality_pgs(
             problem.data.ccgo,
             problem.data.vio,
             problem.data.mu,
-            problem.data.bound_lower,
-            problem.data.bound_upper,
+            *bounds,
             problem.data.P,
             problem.data.v_f,
             problem.data.v_b_friction,
@@ -1486,7 +1492,20 @@ def _solve_sparse_with_bilateral_alternation(path: SparseSCCPath, problem: DualP
     _prepare_sparse_inequality_pgs(path, problem)
     if state._sparse_coupling_allocated:
         _assemble_sparse_bilateral_coupling(path, problem, False)
-    _solve_sparse_bilateral_block(path, problem)
+    effort = path.alternating_effort
+    bounds = None
+    if effort is not None:
+        effort.prepare(problem, path.bilateral_row_nzb_topology)
+        bounds = effort.fixed_bounds
+
+    def solve_joint_block(active_dim=None, block_iteration=-1, *, world_start=0, world_count=None):
+        _solve_sparse_bilateral_block(
+            path, problem, active_dim=active_dim, world_start=world_start, world_count=world_count
+        )
+        if effort is not None:
+            effort.solve(problem, path.all_worlds_mask, block_iteration=block_iteration, active_dim=active_dim)
+
+    solve_joint_block()
     max_unilateral_rows = (
         path.size.max_of_num_bounded_joint_cts + path.size.max_of_max_limits + 3 * path.size.max_of_max_contacts
     )
@@ -1512,27 +1531,24 @@ def _solve_sparse_with_bilateral_alternation(path: SparseSCCPath, problem: DualP
         ],
         device=path.device,
     )
-    batch_size = _sparse_alternating_world_batch_size(path)
+    # The drive gradient is a whole-operator product.
+    batch_size = path.size.num_worlds if effort is not None else _sparse_alternating_world_batch_size(path)
     for world_start in range(0, path.size.num_worlds, batch_size):
         world_count = min(batch_size, path.size.num_worlds - world_start)
         for block_iteration in range(path.max_alternating_iterations):
             _launch_sparse_inequality_pgs(
-                path, problem, block_iteration, world_start=world_start, world_count=world_count
+                path, problem, block_iteration, world_start=world_start, world_count=world_count, bounds=bounds
             )
             if path.should_solve_bilateral_after_block(block_iteration):
                 # Active dimensions depend only on configuration and iteration,
                 # so the global mask can be reused by each independent batch.
                 path.set_bilateral_active_dim(problem, block_iteration)
-                _solve_sparse_bilateral_block(
-                    path,
-                    problem,
-                    active_dim=state.bilateral_active_dim,
-                    world_start=world_start,
-                    world_count=world_count,
+                solve_joint_block(
+                    state.bilateral_active_dim, block_iteration, world_start=world_start, world_count=world_count
                 )
 
     path.set_bilateral_active_dim(problem, -1)
-    _solve_sparse_bilateral_block(path, problem, active_dim=state.bilateral_active_dim)
+    solve_joint_block(state.bilateral_active_dim)
     wp.launch(
         kernel=_set_scc_direct_status_iterations,
         dim=path.size.num_worlds,

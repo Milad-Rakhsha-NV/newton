@@ -1052,16 +1052,14 @@ class SCCSolverConfig:
         resolved mode in every world. PGS adds response-matrix setup and storage;
         APGD applies the response using the factored bilateral operator.
 
-    Defaults to ``None``, which enables elimination when the model contains
-    bounded implicit-PD drives. Their effort rows can be strongly coupled to
-    the bilateral joint rows, making alternating solves converge very slowly.
-    Otherwise, ``None`` selects alternating solves. An explicit boolean
-    overrides the automatic choice for the whole batch.
+    Defaults to ``None``, which enables full elimination when the model
+    contains bounded implicit-PD drives. Otherwise, it selects alternation.
+    An explicit boolean overrides the automatic choice for the whole batch.
 
-    Elimination stores per-world response matrices of bilateral rows times
-    unilateral rows, which can multiply the solver's device memory for large
-    batches of articulated robots with many contacts. Set ``False`` to trade
-    drive accuracy for the smaller alternating workspace.
+    With ``False``, bounded implicit-PD drives use the factored joint response
+    in a separate box solve. Contacts, limits, and joint friction alternate
+    with that joint and drive block. This only stores response columns for
+    the bounded drives, reducing the response storage in contact-rich scenes.
     """
 
     bilateral_solve_interval: int = 1

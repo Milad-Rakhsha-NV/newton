@@ -100,11 +100,28 @@ def initialize_phase(
         wp.atomic_add(condition, 0, 1)
 
 
+@wp.func
+def _moves_in_phase(
+    row: wp.int32,
+    nbc: wp.int32,
+    bcio: wp.int32,
+    lower: wp.array[wp.float32],
+    upper: wp.array[wp.float32],
+) -> bool:
+    if lower and row < nbc:
+        return lower[bcio + row] != upper[bcio + row]
+    return True
+
+
 @wp.kernel
 def seed_scale_probe(
     dim: wp.array[wp.int32],
     vio: wp.array[wp.int32],
     njc: wp.array[wp.int32],
+    nbc: wp.array[wp.int32],
+    bcio: wp.array[wp.int32],
+    lower: wp.array[wp.float32],
+    upper: wp.array[wp.float32],
     estimating: wp.array[wp.bool],
     retry: wp.bool,
     probe: wp.array[wp.float32],
@@ -113,7 +130,7 @@ def seed_scale_probe(
     wid, row = wp.tid()
     if row < dim[wid]:
         value = wp.float32(0.0)
-        if estimating[wid] and row >= njc[wid]:
+        if estimating[wid] and row >= njc[wid] and _moves_in_phase(row - njc[wid], nbc[wid], bcio[wid], lower, upper):
             n = wp.float32(dim[wid] - njc[wid])
             value = 1.0
             if retry:
@@ -127,6 +144,10 @@ def finish_scale_probe(
     dim: wp.array[wp.int32],
     vio: wp.array[wp.int32],
     njc: wp.array[wp.int32],
+    nbc: wp.array[wp.int32],
+    bcio: wp.array[wp.int32],
+    lower: wp.array[wp.float32],
+    upper: wp.array[wp.float32],
     probe: wp.array[wp.float32],
     product: wp.array[wp.float32],
     retry: wp.bool,
@@ -147,6 +168,8 @@ def finish_scale_probe(
     numerator = wp.float64(0.0)
     denominator = wp.float64(0.0)
     for row in range(njc[wid], dim[wid]):
+        if not _moves_in_phase(row - njc[wid], nbc[wid], bcio[wid], lower, upper):
+            continue
         i = vio[wid] + row
         p = wp.float64(product[i])
         d = wp.float64(probe[i])

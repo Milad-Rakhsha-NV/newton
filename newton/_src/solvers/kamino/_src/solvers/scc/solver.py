@@ -24,6 +24,7 @@ from ..common import (
     warmstart_joint_constraints,
     warmstart_limit_constraints,
 )
+from .alternating_effort import AlternatingEffortBlock
 from .apgd import UnilateralAPGD
 from .apgd_kernels import guard_convergence
 from .kernels import (
@@ -249,6 +250,11 @@ class SCCSolver:
         ]
         self._max_unilateral_rows = max(self._unilateral_strides_host, default=0)
         self._allocate_bilateral_solver(model)
+        self._alternating_effort = None
+        if not self._use_schur_complement and self._bilateral_solver is not None and auto_schur:
+            self._alternating_effort = AlternatingEffortBlock(
+                model, self._data, self._bilateral_solver, self._joint_rows_host
+            )
         self._sparse_path = SparseSCCPath(
             device=self._device,
             size=self._size,
@@ -268,6 +274,7 @@ class SCCSolver:
             all_worlds_mask=self._all_worlds_mask,
             should_solve_bilateral_after_block=self._should_solve_bilateral_after_block,
             set_bilateral_active_dim=self._set_bilateral_active_dim,
+            alternating_effort=self._alternating_effort,
         )
         self._limits = limits
         self.set_contacts(contacts)
@@ -533,8 +540,10 @@ class SCCSolver:
         The unilateral block is updated iteratively with projection onto the
         box bounds, nonnegative cone, and Coulomb cones. Without bounded PD
         drives, the default alternates direct bilateral solves with unilateral
-        sweeps. Bounded PD drives automatically select the Schur path, which
-        eliminates the bilateral response through
+        sweeps. With bounded PD drives, explicit alternation groups those
+        drives with the bilateral rows and uses the joint response in their
+        projected solve. The default for bounded PD is the full Schur path,
+        which eliminates the bilateral response through
         ``D_uu - D_ub * D_bb^-1 * D_bu``. The dense path materializes this
         operator for PGS, while sparse PGS applies a compact low-rank
         correction. APGD applies the factored bilateral response in each
@@ -682,12 +691,19 @@ class SCCSolver:
         else:
             self._factor_bilateral_block(problem)
 
-        def solve_bilateral(active_dim=None):
-            """Refresh joint impulses using the existing factorization and row masks."""
+        effort = self._alternating_effort
+        if effort is not None:
+            topology = self._sparse_path.bilateral_row_nzb_topology if problem.sparse else None
+            effort.prepare(problem, topology)
+
+        def solve_bilateral(active_dim=None, block_iteration=-1):
+            """Refresh joints and any bounded drives in the alternating block."""
             if problem.sparse:
                 _solve_sparse_bilateral_block(self._sparse_path, problem, active_dim=active_dim)
             else:
                 self._solve_bilateral_block(problem, active_dim=active_dim)
+            if effort is not None:
+                effort.solve(problem, self._all_worlds_mask, block_iteration=block_iteration, active_dim=active_dim)
 
         solve_bilateral()
         if not self._has_unilateral_constraints:
@@ -696,10 +712,10 @@ class SCCSolver:
             self._apgd.solve(problem)
         else:
             for block in range(self._max_alternating_iterations):
-                self._apgd.solve(problem, block_iteration=block)
+                self._apgd.solve(problem, block_iteration=block, bounds=effort.fixed_bounds if effort else None)
                 if self._should_solve_bilateral_after_block(block):
                     self._set_bilateral_active_dim(problem, block)
-                    solve_bilateral(self._data.state.bilateral_active_dim)
+                    solve_bilateral(self._data.state.bilateral_active_dim, block)
         self._set_bilateral_active_dim(problem, -1)
         solve_bilateral(self._data.state.bilateral_active_dim)
 
@@ -943,7 +959,18 @@ class SCCSolver:
     def _solve_with_bilateral_alternation(self, problem: DualProblem) -> None:
         """Alternate direct bilateral solves with projected unilateral sweeps."""
         self._factor_bilateral_block(problem)
-        self._solve_bilateral_block(problem)
+        effort = self._alternating_effort
+        bounds = (problem.data.bound_lower, problem.data.bound_upper)
+        if effort is not None:
+            effort.prepare(problem)
+            bounds = effort.fixed_bounds
+
+        def solve_joint_block(active_dim=None, block_iteration=-1):
+            self._solve_bilateral_block(problem, active_dim=active_dim)
+            if effort is not None:
+                effort.solve(problem, self._all_worlds_mask, block_iteration=block_iteration, active_dim=active_dim)
+
+        solve_joint_block()
         if not self._has_unilateral_constraints:
             return
 
@@ -991,8 +1018,7 @@ class SCCSolver:
                     problem.data.cio,
                     problem.data.iio,
                     problem.data.mu,
-                    problem.data.bound_lower,
-                    problem.data.bound_upper,
+                    *bounds,
                     problem.data.D,
                     problem.data.P,
                     problem.data.v_b_friction,
@@ -1012,10 +1038,10 @@ class SCCSolver:
             )
             if self._should_solve_bilateral_after_block(block_iteration):
                 self._set_bilateral_active_dim(problem, block_iteration)
-                self._solve_bilateral_block(problem, active_dim=self._data.state.bilateral_active_dim)
+                solve_joint_block(self._data.state.bilateral_active_dim, block_iteration)
 
         self._set_bilateral_active_dim(problem, -1)
-        self._solve_bilateral_block(problem, active_dim=self._data.state.bilateral_active_dim)
+        solve_joint_block(self._data.state.bilateral_active_dim)
         wp.launch(
             kernel=_set_scc_direct_status_iterations,
             dim=self._size.num_worlds,
